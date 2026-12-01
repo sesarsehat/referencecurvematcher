@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pink Noise FFT Analyzer & WAV Renderer</title>
+  <style>
+    :root {
+      --bg: #121417;
+      --panel: #1b1f24;
+      --border: #2c323b;
+      --text: #e6edf3;
+      --muted: #9aa4b2;
+      --pink: #ec4899;
+      --aud: #f59e0b;
+      --eq: #10b981;
+      --accent: #ef4444;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body {
+      margin: 0; padding: 18px; background: var(--bg); color: var(--text);
+      max-width: 1100px; margin-inline: auto; line-height: 1.5;
+    }
+    h1 { font-size: 1.3rem; margin: 0 0 6px; color: #fff; }
+    p.sub { color: var(--muted); font-size: 0.88rem; margin: 0 0 16px; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 8px; padding: 14px; margin-bottom: 12px;
+    }
+    .card h2 { font-size: 0.94rem; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    input[type="file"] {
+      width: 100%; color: var(--muted); font-size: 0.84rem;
+      background: #0d1013; padding: 7px; border-radius: 6px; border: 1px solid var(--border);
+    }
+    .info { font-size: 0.8rem; color: var(--muted); margin-top: 6px; word-break: break-word; }
+    .controls {
+      display: flex; flex-wrap: wrap; gap: 14px; align-items: center;
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 8px; padding: 14px; margin-bottom: 12px;
+    }
+    .ctrl-group { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; color: var(--muted); }
+    .ctrl-group strong { color: var(--text); }
+    select {
+      background: #0d1013; color: #fff; border: 1px solid var(--border);
+      padding: 5px 8px; border-radius: 5px; font-size: 0.82rem;
+    }
+    button {
+      background: var(--accent); color: #fff; border: none; border-radius: 6px;
+      padding: 10px 16px; font-weight: 600; cursor: pointer; font-size: 0.86rem;
+    }
+    button:hover:not(:disabled) { opacity: 0.9; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.secondary { background: #2d333b; }
+    canvas {
+      width: 100%; height: 280px; background: #0d1013;
+      border: 1px solid var(--border); border-radius: 8px; display: block;
+    }
+    .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.8rem; margin: 10px 0 12px; color: var(--muted); }
+    .legend span { display: flex; align-items: center; gap: 6px; }
+    .status { font-size: 0.82rem; color: #fbbf24; margin-left: auto; }
+    .audio-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+    .table-wrap { overflow-x: auto; margin-top: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+    th, td { border: 1px solid var(--border); padding: 6px 7px; text-align: center; white-space: nowrap; }
+    th { background: #16191d; color: var(--muted); font-weight: 600; }
+    .pos { color: #34d399; font-weight: 600; }
+    .neg { color: #f87171; font-weight: 600; }
+  </style>
+</head>
+<body>
+
+  <h1>Pink Noise FFT Analyzer & WAV Renderer</h1>
+  <p class="sub">Bandingkan spektrum rata-rata (LTAS) audio terhadap referensi Pink Noise (-3 dB/oktaf), hitung koreksi EQ, lalu render & unduh hasilnya sebagai WAV.</p>
+
+  <div class="card">
+    <h2><span class="dot" style="background: var(--aud);"></span> File Audio Target</h2>
+    <input type="file" id="fileAud" accept="audio/*" />
+    <div class="info" id="infoAud">Belum ada file audio dipilih</div>
+  </div>
+
+  <div class="controls">
+    <div class="ctrl-group">
+      <label>Blend / Match Amount: <strong id="lblBlend">10%</strong></label>
+      <input type="range" id="blendAmount" min="0" max="100" value="10" step="5" />
+    </div>
+    <div class="ctrl-group">
+      <label>Max Boost/Cut: <strong id="lblLimit">±4.0 dB</strong></label>
+      <input type="range" id="maxLimit" min="1" max="12" value="4" step="0.5" />
+    </div>
+    <div class="ctrl-group">
+      <label>Band Smoothing: <strong id="lblSmooth">1/3 Octave</strong></label>
+      <select id="smoothFactor">
+        <option value="0.25">Halus (1/2 Octave)</option>
+        <option value="0.166" selected>Standar (1/3 Octave)</option>
+        <option value="0.083">Detail (1/6 Octave)</option>
+      </select>
+    </div>
+    <div class="ctrl-group">
+      <label>Output Gain Safety: <strong id="lblGain">0.85</strong></label>
+      <select id="outputGain">
+        <option value="1.0">1.00 (0 dB)</option>
+        <option value="0.85" selected>0.85 (-1.4 dB)</option>
+        <option value="0.70">0.70 (-3.1 dB)</option>
+      </select>
+    </div>
+    <button type="button" id="btnAnalyze" disabled>Analisa & Hitung EQ</button>
+    <span class="status" id="statusText">Pilih file audio terlebih dahulu.</span>
+  </div>
+
+  <div class="card">
+    <canvas id="eqCanvas" width="1040" height="280"></canvas>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--pink)"></i> Referensi Pink Noise (-3 dB/oct)</span>
+      <span><i class="dot" style="background:var(--aud)"></i> Spektrum Audio Target</span>
+      <span><i class="dot" style="background:var(--eq)"></i> Kurva Koreksi EQ (dB)</span>
+    </div>
+    <div class="audio-bar">
+      <button type="button" class="secondary" id="btnRenderWav" disabled>Render & Download WAV</button>
+      <button type="button" class="secondary" id="btnCopyEq" disabled>Salin Nilai EQ (Teks)</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Tabel Koreksi 31-Band EQ</h2>
+    <p style="font-size:0.78rem;color:var(--muted);margin:0 0 6px;">
+      Nilai positif (+) = <strong>boost</strong>, nilai negatif (-) = <strong>cut</strong> pada audio target agar mendekati keseimbangan Pink Noise sesuai persentase blend.
+    </p>
+    <div class="table-wrap" id="tableContainer">
+      <div style="color:var(--muted);font-size:0.82rem;">Belum ada hasil analisa.</div>
+    </div>
+  </div>
+
+  <script>
+  (function() {
+    const workerCode = `
+      const ISO_BANDS = [
+        20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160,
+        200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600,
+        2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000, 20000
+      ];
+      const FFT_SIZE = 4096;
+      const HANN_WINDOW = new Float32Array(FFT_SIZE);
+      for (let i = 0; i < FFT_SIZE; i++) {
+        HANN_WINDOW[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (FFT_SIZE - 1)));
+      }
+
+      function fftRadix2(real, imag) {
+        const n = real.length;
+        let j = 0;
+        for (let i = 0; i < n; i++) {
+          if (i < j) {
+            const tr = real[i]; real[i] = real[j]; real[j] = tr;
+            const ti = imag[i]; imag[i] = imag[j]; imag[j] = ti;
+          }
+          let m = n >> 1;
+          while (m >= 1 && j >= m) { j -= m; m >>= 1; }
+          j += m;
+        }
+        for (let size = 2; size <= n; size <<= 1) {
+          const half = size >> 1;
+          const step = (2 * Math.PI) / size;
+          for (let i = 0; i < n; i += size) {
+            for (let k = 0; k < half; k++) {
+              const angle = -k * step;
+              const wr = Math.cos(angle);
+              const wi = Math.sin(angle);
+              const idx1 = i + k;
+              const idx2 = idx1 + half;
+              const tr = wr * real[idx2] - wi * imag[idx2];
+              const ti = wr * imag[idx2] + wi * real[idx2];
+              real[idx2] = real[idx1] - tr;
+              imag[idx2] = imag[idx1] - ti;
+              real[idx1] += tr;
+              imag[idx1] += ti;
+            }
+          }
+        }
+      }
+
+      // Generate Pink Noise (Paul Kellet approximation) untuk membentuk referensi -3 dB/oktaf yang konsisten
+      function generatePinkNoise(length) {
+        const out = new Float32Array(length);
+        let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+        for (let i = 0; i < length; i++) {
+          const white = Math.random() * 2 - 1;
+          b0 = 0.99886 * b0 + white * 0.0555179;
+          b1 = 0.99332 * b1 + white * 0.0750759;
+          b2 = 0.96900 * b2 + white * 0.1538520;
+          b3 = 0.86650 * b3 + white * 0.3104856;
+          b4 = 0.55000 * b4 + white * 0.5329522;
+          b5 = -0.7616 * b5 - white * 0.0168980;
+          out[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.05;
+          b6 = white * 0.115926;
+        }
+        return out;
+      }
+
+      function computeAverageSpectrum(samples, sampleRate, skipSilence) {
+        const halfBins = FFT_SIZE / 2;
+        const powerAccum = new Float64Array(halfBins);
+        const real = new Float32Array(FFT_SIZE);
+        const imag = new Float32Array(FFT_SIZE);
+        const hop = FFT_SIZE / 2;
+        let validFrames = 0;
+
+        for (let start = 0; start + FFT_SIZE <= samples.length; start += hop) {
+          if (skipSilence) {
+            let rms = 0;
+            for (let i = 0; i < FFT_SIZE; i++) {
+              const s = samples[start + i];
+              rms += s * s;
+            }
+            rms = Math.sqrt(rms / FFT_SIZE);
+            if (rms < 0.0018) continue;
+          }
+
+          for (let i = 0; i < FFT_SIZE; i++) {
+            real[i] = samples[start + i] * HANN_WINDOW[i];
+            imag[i] = 0;
+          }
+          fftRadix2(real, imag);
+
+          for (let b = 1; b < halfBins; b++) {
+            powerAccum[b] += real[b] * real[b] + imag[b] * imag[b];
+          }
+          validFrames++;
+        }
+        if (validFrames === 0) validFrames = 1;
+
+        const binHz = sampleRate / FFT_SIZE;
+        const dbSpectrum = new Float32Array(halfBins);
+        for (let b = 1; b < halfBins; b++) {
+          dbSpectrum[b] = 10 * Math.log10((powerAccum[b] / validFrames) + 1e-20);
+        }
+        return { dbSpectrum, binHz };
+      }
+
+      function sampleBands(dbSpectrum, binHz, octaveFraction) {
+        return ISO_BANDS.map(centerFreq => {
+          const lowFreq = centerFreq / Math.pow(2, octaveFraction);
+          const highFreq = centerFreq * Math.pow(2, octaveFraction);
+          let sumDb = 0, count = 0;
+          const startBin = Math.max(1, Math.floor(lowFreq / binHz));
+          const endBin = Math.min(dbSpectrum.length - 1, Math.ceil(highFreq / binHz));
+          for (let b = startBin; b <= endBin; b++) {
+            sumDb += dbSpectrum[b];
+            count++;
+          }
+          return count > 0 ? sumDb / count : -100;
+        });
+      }
+
+      self.onmessage = function(e) {
+        if (e.data.type === 'ANALYZE') {
+          const { audSamples, sampleRate, octaveFraction } = e.data;
+          const pinkLength = Math.min(Math.max(audSamples.length, sampleRate * 8), sampleRate * 30);
+          const pinkSamples = generatePinkNoise(pinkLength);
+
+          const specPink = computeAverageSpectrum(pinkSamples, sampleRate, false);
+          const specAud = computeAverageSpectrum(audSamples, sampleRate, true);
+
+          const pinkBands = sampleBands(specPink.dbSpectrum, specPink.binHz, octaveFraction);
+          const audBands = sampleBands(specAud.dbSpectrum, specAud.binHz, octaveFraction);
+
+          const rawDiffs = ISO_BANDS.map((_, i) => pinkBands[i] - audBands[i]);
+
+          // Pusatkan selisih di area mid (200 Hz - 5 kHz, index 10..24) agar tidak menaikkan/menurunkan volume global
+          let midSum = 0, midCount = 0;
+          for (let i = 10; i <= 24; i++) {
+            midSum += rawDiffs[i];
+            midCount++;
+          }
+          const midOffset = midSum / midCount;
+
+          const bands = ISO_BANDS.map((freq, i) => ({
+            freq,
+            pinkDb: pinkBands[i],
+            audDb: audBands[i],
+            rawDiff: rawDiffs[i] - midOffset
+          }));
+
+          self.postMessage({ type: 'RESULT', bands });
+        }
+      };
+    `;
+
+    const blob = new Blob([workerCode], { type: 'application/javascript' });
+    const worker = new Worker(URL.createObjectURL(blob));
+
+    let audioCtx = null;
+    let bufferAud = null;
+    let lastFileName = 'Audio_PinkMatched.wav';
+    let lastResult = null;
+
+    const fileAudEl = document.getElementById('fileAud');
+    const btnAnalyze = document.getElementById('btnAnalyze');
+    const btnRenderWav = document.getElementById('btnRenderWav');
+    const btnCopyEq = document.getElementById('btnCopyEq');
+    const statusText = document.getElementById('statusText');
+
+    const blendAmountEl = document.getElementById('blendAmount');
+    const maxLimitEl = document.getElementById('maxLimit');
+    const smoothFactorEl = document.getElementById('smoothFactor');
+    const outputGainEl = document.getElementById('outputGain');
+
+    blendAmountEl.oninput = function() {
+      document.getElementById('lblBlend').textContent = blendAmountEl.value + '%';
+      if (lastResult) recalculateAndDraw();
+    };
+    maxLimitEl.oninput = function() {
+      document.getElementById('lblLimit').innerHTML = '±' + parseFloat(maxLimitEl.value).toFixed(1) + ' dB';
+      if (lastResult) recalculateAndDraw();
+    };
+    smoothFactorEl.onchange = function() {
+      const m = smoothFactorEl.options[smoothFactorEl.selectedIndex].text.match(/\(([^)]+)\)/);
+      if (m) document.getElementById('lblSmooth').textContent = m[1];
+      if (bufferAud) runAnalysis();
+    };
+    outputGainEl.onchange = function() {
+      const val = parseFloat(outputGainEl.value);
+      const db = (20 * Math.log10(val)).toFixed(1);
+      document.getElementById('lblGain').textContent = val.toFixed(2) + ' (' + (db > 0 ? '+' : '') + db + ' dB)';
+    };
+
+    function getAudioContext() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      return audioCtx;
+    }
+
+    function mixToMono(audioBuffer) {
+      const len = audioBuffer.length;
+      const ch = audioBuffer.numberOfChannels;
+      const mono = new Float32Array(len);
+      for (let c = 0; c < ch; c++) {
+        const data = audioBuffer.getChannelData(c);
+        for (let i = 0; i < len; i++) mono[i] += data[i] / ch;
+      }
+      return mono;
+    }
+
+    fileAudEl.onchange = async function(e) {
+      const file = e.target.files[0];
+      if (!file) return;
+      const infoEl = document.getElementById('infoAud');
+      infoEl.textContent = 'Membaca & decode audio...';
+      const arrayBuf = await file.arrayBuffer();
+      const ctx = getAudioContext();
+      bufferAud = await ctx.decodeAudioData(arrayBuf);
+      lastFileName = file.name.replace(/\.[^/.]+$/, '') + '_PinkMatched.wav';
+      infoEl.textContent = file.name + ' | ' + bufferAud.sampleRate + ' Hz | ' + bufferAud.duration.toFixed(1) + ' dtk | ' + bufferAud.numberOfChannels + ' ch';
+      btnAnalyze.disabled = false;
+      statusText.textContent = 'Siap dianalisa.';
+    };
+
+    btnAnalyze.onclick = function() { runAnalysis(); };
+
+    function runAnalysis() {
+      if (!bufferAud) return;
+      btnAnalyze.disabled = true;
+      statusText.textContent = 'Menghitung FFT & referensi Pink Noise...';
+      const monoAud = mixToMono(bufferAud);
+      worker.postMessage({
+        type: 'ANALYZE',
+        audSamples: monoAud,
+        sampleRate: bufferAud.sampleRate,
+        octaveFraction: parseFloat(smoothFactorEl.value)
+      }, [monoAud.buffer]);
+    }
+
+    worker.onmessage = function(e) {
+      if (e.data.type === 'RESULT') {
+        lastResult = e.data;
+        btnAnalyze.disabled = false;
+        btnRenderWav.disabled = false;
+        btnCopyEq.disabled = false;
+        statusText.textContent = 'Analisa selesai!';
+        recalculateAndDraw();
+      }
+    };
+
+    function getScaledCorrection() {
+      const blend = parseFloat(blendAmountEl.value) / 100;
+      const limit = parseFloat(maxLimitEl.value);
+      return lastResult.bands.map(function(b) {
+        let eq = b.rawDiff * blend;
+        if (eq > limit) eq = limit;
+        if (eq < -limit) eq = -limit;
+        return { freq: b.freq, pinkDb: b.pinkDb, audDb: b.audDb, rawDiff: b.rawDiff, eq: eq };
+      });
+    }
+
+    function recalculateAndDraw() {
+      const bands = getScaledCorrection();
+      drawChart(bands);
+      renderTable(bands);
+    }
+
+    function drawChart(bands) {
+      const canvas = document.getElementById('eqCanvas');
+      const ctx = canvas.getContext('2d');
+      const W = canvas.width;
+      const H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+
+      const padL = 48, padR = 20, padT = 20, padB = 30;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const midY = padT + plotH / 2;
+      const dbRange = 15;
+
+      ctx.fillStyle = '#8b949e';
+      ctx.font = '11px sans-serif';
+      ctx.lineWidth = 1;
+
+      for (let db = -12; db <= 12; db += 3) {
+        const y = midY - (db / dbRange) * (plotH / 2);
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(W - padR, y);
+        ctx.strokeStyle = db === 0 ? '#3b4252' : '#1b2028';
+        ctx.stroke();
+        ctx.fillText((db > 0 ? '+' : '') + db + ' dB', 6, y + 4);
+      }
+
+      bands.forEach(function(b, i) {
+        const x = padL + (i / (bands.length - 1)) * plotW;
+        ctx.beginPath();
+        ctx.moveTo(x, padT);
+        ctx.lineTo(x, H - padB);
+        ctx.strokeStyle = '#181c23';
+        ctx.stroke();
+
+        if (i % 2 === 0) {
+          const label = b.freq >= 1000 ? (b.freq / 1000) + 'k' : b.freq;
+          ctx.fillText(label, x - 10, H - 10);
+        }
+      });
+
+      const avgPink = bands.reduce(function(s, b) { return s + b.pinkDb; }, 0) / bands.length;
+      const avgAud = bands.reduce(function(s, b) { return s + b.audDb; }, 0) / bands.length;
+
+      function plotLine(values, color, width, dashed) {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        if (dashed) ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        values.forEach(function(val, i) {
+          const x = padL + (i / (values.length - 1)) * plotW;
+          const clamped = Math.max(-dbRange, Math.min(dbRange, val));
+          const y = midY - (clamped / dbRange) * (plotH / 2);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      plotLine(bands.map(function(b) { return b.pinkDb - avgPink; }), '#ec4899', 2, true);
+      plotLine(bands.map(function(b) { return b.audDb - avgAud; }), '#f59e0b', 2, true);
+      plotLine(bands.map(function(b) { return b.eq; }), '#10b981', 3, false);
+    }
+
+    function renderTable(bands) {
+      let html = '<table><tr><th>Freq (Hz)</th>';
+      bands.forEach(function(b) {
+        const label = b.freq >= 1000 ? (b.freq / 1000) + 'k' : b.freq;
+        html += '<th>' + label + '</th>';
+      });
+      html += '</tr><tr><td><strong>EQ (dB)</strong></td>';
+      bands.forEach(function(b) {
+        const v = b.eq.toFixed(1);
+        const cls = b.eq > 0.1 ? 'pos' : (b.eq < -0.1 ? 'neg' : '');
+        html += '<td class="' + cls + '">' + (b.eq > 0 ? '+' : '') + v + '</td>';
+      });
+      html += '</tr></table>';
+      document.getElementById('tableContainer').innerHTML = html;
+    }
+
+    btnCopyEq.onclick = function() {
+      if (!lastResult) return;
+      const bands = getScaledCorrection();
+      const lines = bands.map(function(b) {
+        return b.freq + ' Hz : ' + (b.eq >= 0 ? '+' : '') + b.eq.toFixed(2) + ' dB';
+      });
+      navigator.clipboard.writeText(lines.join('\n'));
+      statusText.textContent = 'Nilai koreksi EQ disalin ke clipboard!';
+    };
+
+    btnRenderWav.onclick = async function() {
+      if (!bufferAud || !lastResult) return;
+      btnRenderWav.disabled = true;
+      statusText.textContent = 'Merender audio ke WAV...';
+
+      const bands = getScaledCorrection();
+      const offline = new OfflineAudioContext(
+        bufferAud.numberOfChannels,
+        bufferAud.length,
+        bufferAud.sampleRate
+      );
+
+      const src = offline.createBufferSource();
+      src.buffer = bufferAud;
+
+      let prevNode = src;
+      bands.forEach(function(b) {
+        if (Math.abs(b.eq) < 0.05) return;
+        const filter = offline.createBiquadFilter();
+        filter.type = 'peaking';
+        filter.frequency.value = b.freq;
+        filter.Q.value = 4.31;
+        filter.gain.value = b.eq;
+        prevNode.connect(filter);
+        prevNode = filter;
+      });
+
+      const masterGain = offline.createGain();
+      masterGain.gain.value = parseFloat(outputGainEl.value);
+      prevNode.connect(masterGain);
+      masterGain.connect(offline.destination);
+
+      src.start(0);
+      const rendered = await offline.startRendering();
+      const wavBlob = audioBufferToWav(rendered);
+
+      const url = URL.createObjectURL(wavBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = lastFileName;
+      a.click();
+
+      btnRenderWav.disabled = false;
+      statusText.textContent = 'Render selesai & WAV terunduh!';
+    };
+
+    function audioBufferToWav(buffer) {
+      const numCh = buffer.numberOfChannels;
+      const sampleRate = buffer.sampleRate;
+      const format = 1;
+      const bitDepth = 16;
+      const samples = buffer.length;
+      const blockAlign = numCh * (bitDepth / 8);
+      const byteRate = sampleRate * blockAlign;
+      const dataSize = samples * blockAlign;
+      const buf = new ArrayBuffer(44 + dataSize);
+      const view = new DataView(buf);
+
+      function writeStr(offset, str) {
+        for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+      }
+
+      writeStr(0, 'RIFF');
+      view.setUint32(4, 36 + dataSize, true);
+      writeStr(8, 'WAVE');
+      writeStr(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, format, true);
+      view.setUint16(22, numCh, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, byteRate, true);
+      view.setUint16(32, blockAlign, true);
+      view.setUint16(34, bitDepth, true);
+      writeStr(36, 'data');
+      view.setUint32(40, dataSize, true);
+
+      const channels = [];
+      for (let c = 0; c < numCh; c++) channels.push(buffer.getChannelData(c));
+
+      let offset = 44;
+      for (let i = 0; i < samples; i++) {
+        for (let c = 0; c < numCh; c++) {
+          const s = Math.max(-1, Math.min(1, channels[c][i]));
+          view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+          offset += 2;
+        }
+      }
+      return new Blob([buf], { type: 'audio/wav' });
+    }
+  })();
+  </script>
+</body>
+</html>
