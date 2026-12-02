@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Pink Noise FFT Analyzer & WAV Renderer</title>
+  <title>Reference Curve FFT Analyzer & WAV Renderer</title>
   <style>
     :root {
       --bg: #121417;
@@ -70,8 +70,8 @@
 </head>
 <body>
 
-  <h1>Pink Noise FFT Analyzer & WAV Renderer</h1>
-  <p class="sub">Bandingkan spektrum rata-rata (LTAS) audio terhadap referensi Pink Noise (-3 dB/oktaf), hitung koreksi EQ, lalu render & unduh hasilnya sebagai WAV 24-bit dengan TPDF dither halus.</p>
+  <h1>Reference Curve FFT Analyzer & WAV Renderer</h1>
+  <p class="sub">Bandingkan spektrum rata-rata (LTAS) audio terhadap kurva referensi pilihan (Pink Noise, Brown Noise, Harman-Inspired, atau White Noise), hitung koreksi EQ, lalu render ke WAV 24-bit dengan TPDF dither.</p>
 
   <div class="card">
     <h2><span class="dot" style="background: var(--aud);"></span> File Audio Target</h2>
@@ -80,6 +80,15 @@
   </div>
 
   <div class="controls">
+    <div class="ctrl-group">
+      <label>Kurva Referensi:</label>
+      <select id="curvePreset">
+        <option value="pink" selected>Pink Noise (-3 dB/oct)</option>
+        <option value="brown">Brown Noise (-6 dB/oct)</option>
+        <option value="harman">Harman-Inspired</option>
+        <option value="white">White Noise (0 dB/oct)</option>
+      </select>
+    </div>
     <div class="ctrl-group">
       <label>Blend / Match Amount: <strong id="lblBlend">10%</strong></label>
       <input type="range" id="blendAmount" min="0" max="100" value="10" step="5" />
@@ -111,7 +120,7 @@
   <div class="card">
     <canvas id="eqCanvas" width="1040" height="280"></canvas>
     <div class="legend">
-      <span><i class="dot" style="background:var(--pink)"></i> Referensi Pink Noise (-3 dB/oct)</span>
+      <span><i class="dot" style="background:var(--pink)"></i> <span id="lblLegendRef">Referensi Pink Noise (-3 dB/oct)</span></span>
       <span><i class="dot" style="background:var(--aud)"></i> Spektrum Audio Target</span>
       <span><i class="dot" style="background:var(--eq)"></i> Kurva Koreksi EQ (dB)</span>
     </div>
@@ -124,7 +133,7 @@
   <div class="card">
     <h2>Tabel Koreksi 31-Band EQ</h2>
     <p style="font-size:0.78rem;color:var(--muted);margin:0 0 6px;">
-      Nilai positif (+) = <strong>boost</strong>, nilai negatif (-) = <strong>cut</strong> pada audio target agar mendekati keseimbangan Pink Noise sesuai persentase blend.
+      Nilai positif (+) = <strong>boost</strong>, nilai negatif (-) = <strong>cut</strong> pada audio target agar mendekati kurva referensi pilihan sesuai persentase blend.
     </p>
     <div class="table-wrap" id="tableContainer">
       <div style="color:var(--muted);font-size:0.82rem;">Belum ada hasil analisa.</div>
@@ -133,6 +142,13 @@
 
   <script>
   (function() {
+    const CURVE_META = {
+      pink: { label: 'Referensi Pink Noise (-3 dB/oct)', tag: 'PinkMatched' },
+      brown: { label: 'Referensi Brown Noise (-6 dB/oct)', tag: 'BrownMatched' },
+      harman: { label: 'Referensi Harman-Inspired', tag: 'HarmanMatched' },
+      white: { label: 'Referensi White Noise (0 dB/oct)', tag: 'WhiteMatched' }
+    };
+
     const workerCode = `
       const ISO_BANDS = [
         20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160,
@@ -178,7 +194,16 @@
         }
       }
 
-      // Generate Pink Noise (Paul Kellet approximation) untuk membentuk referensi -3 dB/oktaf yang konsisten
+      // Generate White Noise (-1..1)
+      function generateWhiteNoise(length) {
+        const out = new Float32Array(length);
+        for (let i = 0; i < length; i++) {
+          out[i] = (Math.random() * 2 - 1) * 0.25;
+        }
+        return out;
+      }
+
+      // Generate Pink Noise (Paul Kellet approximation, ~ -3 dB/oct)
       function generatePinkNoise(length) {
         const out = new Float32Array(length);
         let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
@@ -194,6 +219,35 @@
           b6 = white * 0.115926;
         }
         return out;
+      }
+
+      // Generate Brown Noise (integrated white noise, ~ -6 dB/oct)
+      function generateBrownNoise(length) {
+        const out = new Float32Array(length);
+        let lastOut = 0;
+        for (let i = 0; i < length; i++) {
+          const white = Math.random() * 2 - 1;
+          lastOut = (lastOut + (0.02 * white)) / 1.02;
+          out[i] = lastOut * 3.5 * 0.15;
+        }
+        return out;
+      }
+
+      // Kurva Harman-Inspired pada 31 band ISO (referensi 1 kHz = 0 dB)
+      function getHarmanBandsDb() {
+        return ISO_BANDS.map(f => {
+          const oct = Math.log2(f / 1000);
+          let val = -3.8 * oct;
+          if (f < 120) val += 2.2 * Math.min(1, (120 - f) / 90);
+          if (f > 6000) val -= 1.8 * Math.min(1, (f - 6000) / 10000);
+          return val;
+        });
+      }
+
+      function generateReferenceSamples(preset, length) {
+        if (preset === 'brown') return generateBrownNoise(length);
+        if (preset === 'white') return generateWhiteNoise(length);
+        return generatePinkNoise(length);
       }
 
       function computeAverageSpectrum(samples, sampleRate, skipSilence) {
@@ -253,17 +307,22 @@
 
       self.onmessage = function(e) {
         if (e.data.type === 'ANALYZE') {
-          const { audSamples, sampleRate, octaveFraction } = e.data;
-          const pinkLength = Math.min(Math.max(audSamples.length, sampleRate * 8), sampleRate * 30);
-          const pinkSamples = generatePinkNoise(pinkLength);
+          const { audSamples, sampleRate, octaveFraction, curvePreset } = e.data;
+          const refLength = Math.min(Math.max(audSamples.length, sampleRate * 8), sampleRate * 30);
 
-          const specPink = computeAverageSpectrum(pinkSamples, sampleRate, false);
+          let refBands;
+          if (curvePreset === 'harman') {
+            refBands = getHarmanBandsDb();
+          } else {
+            const refSamples = generateReferenceSamples(curvePreset, refLength);
+            const specRef = computeAverageSpectrum(refSamples, sampleRate, false);
+            refBands = sampleBands(specRef.dbSpectrum, specRef.binHz, octaveFraction);
+          }
+
           const specAud = computeAverageSpectrum(audSamples, sampleRate, true);
-
-          const pinkBands = sampleBands(specPink.dbSpectrum, specPink.binHz, octaveFraction);
           const audBands = sampleBands(specAud.dbSpectrum, specAud.binHz, octaveFraction);
 
-          const rawDiffs = ISO_BANDS.map((_, i) => pinkBands[i] - audBands[i]);
+          const rawDiffs = ISO_BANDS.map((_, i) => refBands[i] - audBands[i]);
 
           // Pusatkan selisih di area mid (200 Hz - 5 kHz, index 10..24) agar tidak menaikkan/menurunkan volume global
           let midSum = 0, midCount = 0;
@@ -275,12 +334,12 @@
 
           const bands = ISO_BANDS.map((freq, i) => ({
             freq,
-            pinkDb: pinkBands[i],
+            refDb: refBands[i],
             audDb: audBands[i],
             rawDiff: rawDiffs[i] - midOffset
           }));
 
-          self.postMessage({ type: 'RESULT', bands });
+          self.postMessage({ type: 'RESULT', bands, curvePreset });
         }
       };
     `;
@@ -290,10 +349,11 @@
 
     let audioCtx = null;
     let bufferAud = null;
-    let lastFileName = 'Audio_PinkMatched_24bit.wav';
+    let baseFileName = 'Audio';
     let lastResult = null;
 
     const fileAudEl = document.getElementById('fileAud');
+    const curvePresetEl = document.getElementById('curvePreset');
     const btnAnalyze = document.getElementById('btnAnalyze');
     const btnRenderWav = document.getElementById('btnRenderWav');
     const btnCopyEq = document.getElementById('btnCopyEq');
@@ -304,6 +364,15 @@
     const smoothFactorEl = document.getElementById('smoothFactor');
     const outputGainEl = document.getElementById('outputGain');
 
+    function updateCurveLegend() {
+      const meta = CURVE_META[curvePresetEl.value] || CURVE_META.pink;
+      document.getElementById('lblLegendRef').textContent = meta.label;
+    }
+
+    curvePresetEl.onchange = function() {
+      updateCurveLegend();
+      if (bufferAud) runAnalysis();
+    };
     blendAmountEl.oninput = function() {
       document.getElementById('lblBlend').textContent = blendAmountEl.value + '%';
       if (lastResult) recalculateAndDraw();
@@ -347,248 +416,4 @@
       const arrayBuf = await file.arrayBuffer();
       const ctx = getAudioContext();
       bufferAud = await ctx.decodeAudioData(arrayBuf);
-      lastFileName = file.name.replace(/\.[^/.]+$/, '') + '_PinkMatched_24bit.wav';
-      infoEl.textContent = file.name + ' | ' + bufferAud.sampleRate + ' Hz | ' + bufferAud.duration.toFixed(1) + ' dtk | ' + bufferAud.numberOfChannels + ' ch';
-      btnAnalyze.disabled = false;
-      statusText.textContent = 'Siap dianalisa.';
-    };
-
-    btnAnalyze.onclick = function() { runAnalysis(); };
-
-    function runAnalysis() {
-      if (!bufferAud) return;
-      btnAnalyze.disabled = true;
-      statusText.textContent = 'Menghitung FFT & referensi Pink Noise...';
-      const monoAud = mixToMono(bufferAud);
-      worker.postMessage({
-        type: 'ANALYZE',
-        audSamples: monoAud,
-        sampleRate: bufferAud.sampleRate,
-        octaveFraction: parseFloat(smoothFactorEl.value)
-      }, [monoAud.buffer]);
-    }
-
-    worker.onmessage = function(e) {
-      if (e.data.type === 'RESULT') {
-        lastResult = e.data;
-        btnAnalyze.disabled = false;
-        btnRenderWav.disabled = false;
-        btnCopyEq.disabled = false;
-        statusText.textContent = 'Analisa selesai!';
-        recalculateAndDraw();
-      }
-    };
-
-    function getScaledCorrection() {
-      const blend = parseFloat(blendAmountEl.value) / 100;
-      const limit = parseFloat(maxLimitEl.value);
-      return lastResult.bands.map(function(b) {
-        let eq = b.rawDiff * blend;
-        if (eq > limit) eq = limit;
-        if (eq < -limit) eq = -limit;
-        return { freq: b.freq, pinkDb: b.pinkDb, audDb: b.audDb, rawDiff: b.rawDiff, eq: eq };
-      });
-    }
-
-    function recalculateAndDraw() {
-      const bands = getScaledCorrection();
-      drawChart(bands);
-      renderTable(bands);
-    }
-
-    function drawChart(bands) {
-      const canvas = document.getElementById('eqCanvas');
-      const ctx = canvas.getContext('2d');
-      const W = canvas.width;
-      const H = canvas.height;
-      ctx.clearRect(0, 0, W, H);
-
-      const padL = 48, padR = 20, padT = 20, padB = 30;
-      const plotW = W - padL - padR;
-      const plotH = H - padT - padB;
-      const midY = padT + plotH / 2;
-      const dbRange = 15;
-
-      ctx.fillStyle = '#8b949e';
-      ctx.font = '11px sans-serif';
-      ctx.lineWidth = 1;
-
-      for (let db = -12; db <= 12; db += 3) {
-        const y = midY - (db / dbRange) * (plotH / 2);
-        ctx.beginPath();
-        ctx.moveTo(padL, y);
-        ctx.lineTo(W - padR, y);
-        ctx.strokeStyle = db === 0 ? '#3b4252' : '#1b2028';
-        ctx.stroke();
-        ctx.fillText((db > 0 ? '+' : '') + db + ' dB', 6, y + 4);
-      }
-
-      bands.forEach(function(b, i) {
-        const x = padL + (i / (bands.length - 1)) * plotW;
-        ctx.beginPath();
-        ctx.moveTo(x, padT);
-        ctx.lineTo(x, H - padB);
-        ctx.strokeStyle = '#181c23';
-        ctx.stroke();
-
-        if (i % 2 === 0) {
-          const label = b.freq >= 1000 ? (b.freq / 1000) + 'k' : b.freq;
-          ctx.fillText(label, x - 10, H - 10);
-        }
-      });
-
-      const avgPink = bands.reduce(function(s, b) { return s + b.pinkDb; }, 0) / bands.length;
-      const avgAud = bands.reduce(function(s, b) { return s + b.audDb; }, 0) / bands.length;
-
-      function plotLine(values, color, width, dashed) {
-        ctx.save();
-        ctx.strokeStyle = color;
-        ctx.lineWidth = width;
-        if (dashed) ctx.setLineDash([5, 4]);
-        ctx.beginPath();
-        values.forEach(function(val, i) {
-          const x = padL + (i / (values.length - 1)) * plotW;
-          const clamped = Math.max(-dbRange, Math.min(dbRange, val));
-          const y = midY - (clamped / dbRange) * (plotH / 2);
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      plotLine(bands.map(function(b) { return b.pinkDb - avgPink; }), '#ec4899', 2, true);
-      plotLine(bands.map(function(b) { return b.audDb - avgAud; }), '#f59e0b', 2, true);
-      plotLine(bands.map(function(b) { return b.eq; }), '#10b981', 3, false);
-    }
-
-    function renderTable(bands) {
-      let html = '<table><tr><th>Freq (Hz)</th>';
-      bands.forEach(function(b) {
-        const label = b.freq >= 1000 ? (b.freq / 1000) + 'k' : b.freq;
-        html += '<th>' + label + '</th>';
-      });
-      html += '</tr><tr><td><strong>EQ (dB)</strong></td>';
-      bands.forEach(function(b) {
-        const v = b.eq.toFixed(1);
-        const cls = b.eq > 0.1 ? 'pos' : (b.eq < -0.1 ? 'neg' : '');
-        html += '<td class="' + cls + '">' + (b.eq > 0 ? '+' : '') + v + '</td>';
-      });
-      html += '</tr></table>';
-      document.getElementById('tableContainer').innerHTML = html;
-    }
-
-    btnCopyEq.onclick = function() {
-      if (!lastResult) return;
-      const bands = getScaledCorrection();
-      const lines = bands.map(function(b) {
-        return b.freq + ' Hz : ' + (b.eq >= 0 ? '+' : '') + b.eq.toFixed(2) + ' dB';
-      });
-      navigator.clipboard.writeText(lines.join('\n'));
-      statusText.textContent = 'Nilai koreksi EQ disalin ke clipboard!';
-    };
-
-    btnRenderWav.onclick = async function() {
-      if (!bufferAud || !lastResult) return;
-      btnRenderWav.disabled = true;
-      statusText.textContent = 'Merender audio ke WAV 24-bit...';
-
-      const bands = getScaledCorrection();
-      const offline = new OfflineAudioContext(
-        bufferAud.numberOfChannels,
-        bufferAud.length,
-        bufferAud.sampleRate
-      );
-
-      const src = offline.createBufferSource();
-      src.buffer = bufferAud;
-
-      let prevNode = src;
-      bands.forEach(function(b) {
-        if (Math.abs(b.eq) < 0.05) return;
-        const filter = offline.createBiquadFilter();
-        filter.type = 'peaking';
-        filter.frequency.value = b.freq;
-        filter.Q.value = 4.31;
-        filter.gain.value = b.eq;
-        prevNode.connect(filter);
-        prevNode = filter;
-      });
-
-      const masterGain = offline.createGain();
-      masterGain.gain.value = parseFloat(outputGainEl.value);
-      prevNode.connect(masterGain);
-      masterGain.connect(offline.destination);
-
-      src.start(0);
-      const rendered = await offline.startRendering();
-      const wavBlob = audioBufferToWav24(rendered);
-
-      const url = URL.createObjectURL(wavBlob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = lastFileName;
-      a.click();
-
-      btnRenderWav.disabled = false;
-      statusText.textContent = 'Render 24-bit (TPDF dither) selesai & WAV terunduh!';
-    };
-
-    function audioBufferToWav24(buffer) {
-      const numCh = buffer.numberOfChannels;
-      const sampleRate = buffer.sampleRate;
-      const format = 1; // PCM integer
-      const bitDepth = 24;
-      const bytesPerSample = bitDepth / 8;
-      const samples = buffer.length;
-      const blockAlign = numCh * bytesPerSample;
-      const byteRate = sampleRate * blockAlign;
-      const dataSize = samples * blockAlign;
-      const buf = new ArrayBuffer(44 + dataSize);
-      const view = new DataView(buf);
-
-      function writeStr(offset, str) {
-        for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
-      }
-
-      writeStr(0, 'RIFF');
-      view.setUint32(4, 36 + dataSize, true);
-      writeStr(8, 'WAVE');
-      writeStr(12, 'fmt ');
-      view.setUint32(16, 16, true);
-      view.setUint16(20, format, true);
-      view.setUint16(22, numCh, true);
-      view.setUint32(24, sampleRate, true);
-      view.setUint32(28, byteRate, true);
-      view.setUint16(32, blockAlign, true);
-      view.setUint16(34, bitDepth, true);
-      writeStr(36, 'data');
-      view.setUint32(40, dataSize, true);
-
-      const channels = [];
-      for (let c = 0; c < numCh; c++) channels.push(buffer.getChannelData(c));
-
-      let offset = 44;
-      for (let i = 0; i < samples; i++) {
-        for (let c = 0; c < numCh; c++) {
-          const s = Math.max(-1, Math.min(1, channels[c][i]));
-          // Triangular PDF (TPDF) dither dengan amplitudo 1 LSB agar transisi naik-turun tetap halus
-          const tpdf = (Math.random() - Math.random());
-          const scaled = s < 0 ? (s * 0x800000) + tpdf : (s * 0x7FFFFF) + tpdf;
-          let val = Math.round(scaled);
-          if (val > 0x7FFFFF) val = 0x7FFFFF;
-          if (val < -0x800000) val = -0x800000;
-          if (val < 0) val += 0x1000000;
-
-          view.setUint8(offset, val & 0xFF);
-          view.setUint8(offset + 1, (val >> 8) & 0xFF);
-          view.setUint8(offset + 2, (val >> 16) & 0xFF);
-          offset += 3;
-        }
-      }
-      return new Blob([buf], { type: 'audio/wav' });
-    }
-  })();
-  </script>
-</body>
-</html>
+      baseFileName =
