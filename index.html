@@ -155,7 +155,7 @@
       2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000, 20000
     ];
 
-    const workerCode = `
+    const workerBody = `
       const ISO_BANDS = ${JSON.stringify(ISO_BANDS)};
 
       function radix2FFT(re, im) {
@@ -232,7 +232,6 @@
             re[i] = s * win[i];
             im[i] = 0;
           }
-          // Abaikan bagian sunyi/silence agar tidak merusak rata-rata spektrum
           if (frameEnergy / fftSize < 1e-7) continue;
 
           radix2FFT(re, im);
@@ -264,7 +263,6 @@
           for (let b = 1; b < halfBins; b++) {
             const f = b * binWidth;
             if (f >= fLow && f <= fHigh) {
-              // Konversi PSD ke energi per-oktaf (proportional to f) agar sebanding dengan kurva logaritmik
               sumP += (accumPower[b] / frames) * f;
               count++;
             }
@@ -274,7 +272,6 @@
           refBandDb[i] = getReferenceDb(fc, preset);
         }
 
-        // Normalisasi ke titik 1 kHz (index 17) agar selisih level keseluruhan tidak memengaruhi bentuk EQ
         const normAud = rawBandDb[17];
         const normRef = refBandDb[17];
         const targetCurve = new Float64Array(ISO_BANDS.length);
@@ -290,10 +287,13 @@
           eqCurve[i] = diff;
         }
 
-        return { targetCurve, refCurve, eqCurve };
+        return {
+          targetCurve: Array.from(targetCurve),
+          refCurve: Array.from(refCurve),
+          eqCurve: Array.from(eqCurve)
+        };
       }
 
-      // Biquad Peaking EQ + TPDF Dither 24-bit WAV Encoder
       function applyBiquadPeaking(samples, sampleRate, freq, gainDb, Q) {
         if (Math.abs(gainDb) < 0.05) return samples;
         const A = Math.pow(10, gainDb / 40);
@@ -352,7 +352,7 @@
         writeStr(8, 'WAVE');
         writeStr(12, 'fmt ');
         view.setUint32(16, 16, true);
-        view.setUint16(20, 1, true); // PCM
+        view.setUint16(20, 1, true);
         view.setUint16(22, numCh, true);
         view.setUint32(24, sampleRate, true);
         view.setUint32(28, sampleRate * blockAlign, true);
@@ -366,7 +366,6 @@
         for (let i = 0; i < len; i++) {
           for (let c = 0; c < numCh; c++) {
             let s = processed[c][i] * outputGain;
-            // TPDF Dither 1 LSB pada skala 24-bit
             const dither = (Math.random() - Math.random()) / maxInt24;
             s += dither;
             if (s > 1) s = 1;
@@ -380,20 +379,26 @@
         }
         return buffer;
       }
-
-      self.onmessage = function(e) {
-        if (e.data.cmd === 'analyze') {
-          const res = analyze(e.data);
-          self.postMessage({ cmd: 'analyzed', result: res });
-        } else if (e.data.cmd === 'render') {
-          const wavBuffer = renderWav24(e.data);
-          self.postMessage({ cmd: 'rendered', wavBuffer }, [wavBuffer]);
-        }
-      };
     `;
 
-    const blob = new Blob([workerCode], { type: 'application/javascript' });
-    const worker = new Worker(URL.createObjectURL(blob));
+    const engine = new Function(workerBody + '; return { analyze, renderWav24 };')();
+
+    let worker = null;
+    try {
+      const blob = new Blob([workerBody + `
+        self.onmessage = function(e) {
+          if (e.data.cmd === 'analyze') {
+            self.postMessage({ cmd: 'analyzed', result: analyze(e.data) });
+          } else if (e.data.cmd === 'render') {
+            const wavBuffer = renderWav24(e.data);
+            self.postMessage({ cmd: 'rendered', wavBuffer }, [wavBuffer]);
+          }
+        };
+      `], { type: 'application/javascript' });
+      worker = new Worker(URL.createObjectURL(blob));
+    } catch (_) {
+      worker = null;
+    }
 
     const fileAud = document.getElementById('fileAud');
     const infoAud = document.getElementById('infoAud');
@@ -434,6 +439,35 @@
       lblLegendRef.textContent = CURVE_META[curvePreset.value].label;
     });
 
+    function handleAnalyzed(result) {
+      lastResult = result;
+      drawChart(lastResult);
+      renderTable(lastResult);
+      statusText.textContent = 'Analisa selesai.';
+      btnAnalyze.disabled = false;
+      btnRenderWav.disabled = false;
+      btnCopyEq.disabled = false;
+    }
+
+    function handleRendered(wavBuffer) {
+      const wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
+      const url = URL.createObjectURL(wavBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${fileNameBase}_${CURVE_META[curvePreset.value].tag}_24bit.wav`;
+      a.click();
+      URL.revokeObjectURL(url);
+      statusText.textContent = 'File WAV 24-bit berhasil diunduh.';
+      btnRenderWav.disabled = false;
+    }
+
+    if (worker) {
+      worker.onmessage = (e) => {
+        if (e.data.cmd === 'analyzed') handleAnalyzed(e.data.result);
+        else if (e.data.cmd === 'rendered') handleRendered(e.data.wavBuffer);
+      };
+    }
+
     fileAud.addEventListener('change', async (e) => {
       const file = e.target.files[0];
       if (!file) return;
@@ -449,7 +483,7 @@
         const audioBuf = await audioCtx.decodeAudioData(arrayBuf);
         const channels = [];
         for (let c = 0; c < audioBuf.numberOfChannels; c++) {
-          channels.push(audioBuf.getChannelData(c));
+          channels.push(new Float32Array(audioBuf.getChannelData(c)));
         }
         decodedAudio = {
           channels,
@@ -459,7 +493,7 @@
         infoAud.textContent = `${file.name} | ${audioBuf.sampleRate} Hz | ${audioBuf.numberOfChannels} ch | ${audioBuf.duration.toFixed(1)} detik`;
         statusText.textContent = 'Audio siap dianalisa.';
         btnAnalyze.disabled = false;
-        audioCtx.close();
+        await audioCtx.close();
       } catch (err) {
         statusText.textContent = 'Gagal membaca file audio: ' + err.message;
       }
@@ -469,7 +503,7 @@
       if (!decodedAudio) return;
       statusText.textContent = 'Menghitung FFT LTAS...';
       btnAnalyze.disabled = true;
-      worker.postMessage({
+      const payload = {
         cmd: 'analyze',
         channels: decodedAudio.channels,
         sampleRate: decodedAudio.sampleRate,
@@ -477,20 +511,30 @@
         blend: parseFloat(blendAmount.value),
         maxLimit: parseFloat(maxLimit.value),
         smoothOct: parseFloat(smoothFactor.value)
-      });
+      };
+      if (worker) {
+        worker.postMessage(payload);
+      } else {
+        setTimeout(() => handleAnalyzed(engine.analyze(payload)), 20);
+      }
     });
 
     btnRenderWav.addEventListener('click', () => {
       if (!decodedAudio || !lastResult) return;
       statusText.textContent = 'Merender WAV 24-bit + TPDF dither...';
       btnRenderWav.disabled = true;
-      worker.postMessage({
+      const payload = {
         cmd: 'render',
         channels: decodedAudio.channels,
         sampleRate: decodedAudio.sampleRate,
         eqCurve: lastResult.eqCurve,
         outputGain: parseFloat(outputGain.value)
-      });
+      };
+      if (worker) {
+        worker.postMessage(payload);
+      } else {
+        setTimeout(() => handleRendered(engine.renderWav24(payload)), 20);
+      }
     });
 
     btnCopyEq.addEventListener('click', () => {
@@ -503,28 +547,6 @@
         statusText.textContent = 'Nilai 31-band EQ disalin ke clipboard.';
       });
     });
-
-    worker.onmessage = (e) => {
-      if (e.data.cmd === 'analyzed') {
-        lastResult = e.data.result;
-        drawChart(lastResult);
-        renderTable(lastResult);
-        statusText.textContent = 'Analisa selesai.';
-        btnAnalyze.disabled = false;
-        btnRenderWav.disabled = false;
-        btnCopyEq.disabled = false;
-      } else if (e.data.cmd === 'rendered') {
-        const wavBlob = new Blob([e.data.wavBuffer], { type: 'audio/wav' });
-        const url = URL.createObjectURL(wavBlob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${fileNameBase}_${CURVE_META[curvePreset.value].tag}_24bit.wav`;
-        a.click();
-        URL.revokeObjectURL(url);
-        statusText.textContent = 'File WAV 24-bit berhasil diunduh.';
-        btnRenderWav.disabled = false;
-      }
-    };
 
     function drawChart({ targetCurve, refCurve, eqCurve }) {
       const w = canvas.width;
@@ -539,8 +561,6 @@
       const yFromDb = (db) => padT + ((maxDb - db) / (maxDb - minDb)) * plotH;
       const xFromFreq = (f) => padL + (Math.log10(f / 20) / Math.log10(20000 / 20)) * plotW;
 
-      // Grid horizontal (dB)
-      ctx.strokeStyle = '#222730';
       ctx.lineWidth = 1;
       ctx.fillStyle = '#8b949e';
       ctx.font = '11px system-ui';
@@ -555,7 +575,6 @@
         ctx.fillText((db > 0 ? '+' : '') + db + ' dB', padL - 6, y + 4);
       }
 
-      // Grid vertikal (Frekuensi)
       const gridFreqs = [20, 31.5, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
       ctx.textAlign = 'center';
       gridFreqs.forEach(f => {
