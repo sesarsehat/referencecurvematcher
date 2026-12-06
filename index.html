@@ -149,4 +149,469 @@
       white: { label: 'Referensi White Noise (0 dB/oct)', tag: 'WhiteMatched' }
     };
 
-    const workerCode =
+    const ISO_BANDS = [
+      20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160,
+      200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600,
+      2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000, 20000
+    ];
+
+    const workerCode = `
+      const ISO_BANDS = ${JSON.stringify(ISO_BANDS)};
+
+      function radix2FFT(re, im) {
+        const n = re.length;
+        for (let i = 1, j = 0; i < n; i++) {
+          let bit = n >> 1;
+          for (; j & bit; bit >>= 1) j ^= bit;
+          j ^= bit;
+          if (i < j) {
+            let tmp = re[i]; re[i] = re[j]; re[j] = tmp;
+            tmp = im[i]; im[i] = im[j]; im[j] = tmp;
+          }
+        }
+        for (let len = 2; len <= n; len <<= 1) {
+          const ang = -2 * Math.PI / len;
+          const wLenRe = Math.cos(ang);
+          const wLenIm = Math.sin(ang);
+          for (let i = 0; i < n; i += len) {
+            let wRe = 1, wIm = 0;
+            for (let j = 0; j < len / 2; j++) {
+              const uRe = re[i + j], uIm = im[i + j];
+              const vRe = re[i + j + len / 2] * wRe - im[i + j + len / 2] * wIm;
+              const vIm = re[i + j + len / 2] * wIm + im[i + j + len / 2] * wRe;
+              re[i + j] = uRe + vRe;
+              im[i + j] = uIm + vIm;
+              re[i + j + len / 2] = uRe - vRe;
+              im[i + j + len / 2] = uIm - vIm;
+              const nextWRe = wRe * wLenRe - wIm * wLenIm;
+              wIm = wRe * wLenIm + wIm * wLenRe;
+              wRe = nextWRe;
+            }
+          }
+        }
+      }
+
+      function getReferenceDb(freq, preset) {
+        const octavesFrom1k = Math.log2(freq / 1000);
+        if (preset === 'pink') return -3.0 * octavesFrom1k;
+        if (preset === 'brown') return -6.0 * octavesFrom1k;
+        if (preset === 'white') return 0.0;
+        if (preset === 'harman') {
+          let slope = -3.2 * octavesFrom1k;
+          if (freq < 120) slope += 2.5 * Math.log2(120 / Math.max(freq, 20));
+          if (freq > 1500 && freq < 5000) slope += 1.2 * Math.sin(((freq - 1500) / 3500) * Math.PI);
+          if (freq > 8000) slope -= 2.0 * Math.log2(freq / 8000);
+          return slope;
+        }
+        return -3.0 * octavesFrom1k;
+      }
+
+      function computeLTAS(channels, sampleRate) {
+        const fftSize = 8192;
+        const hopSize = 4096;
+        const halfBins = fftSize / 2;
+        const win = new Float32Array(fftSize);
+        for (let i = 0; i < fftSize; i++) {
+          win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (fftSize - 1)));
+        }
+
+        const accumPower = new Float64Array(halfBins);
+        let frames = 0;
+        const re = new Float64Array(fftSize);
+        const im = new Float64Array(fftSize);
+        const totalSamples = channels[0].length;
+        const numCh = channels.length;
+
+        for (let pos = 0; pos + fftSize <= totalSamples; pos += hopSize) {
+          let frameEnergy = 0;
+          for (let i = 0; i < fftSize; i++) {
+            let s = 0;
+            for (let c = 0; c < numCh; c++) s += channels[c][pos + i];
+            s /= numCh;
+            frameEnergy += s * s;
+            re[i] = s * win[i];
+            im[i] = 0;
+          }
+          // Abaikan bagian sunyi/silence agar tidak merusak rata-rata spektrum
+          if (frameEnergy / fftSize < 1e-7) continue;
+
+          radix2FFT(re, im);
+          for (let b = 1; b < halfBins; b++) {
+            accumPower[b] += re[b] * re[b] + im[b] * im[b];
+          }
+          frames++;
+        }
+
+        if (frames === 0) frames = 1;
+        const binWidth = sampleRate / fftSize;
+        return { accumPower, frames, binWidth, halfBins };
+      }
+
+      function analyze(data) {
+        const { channels, sampleRate, preset, blend, maxLimit, smoothOct } = data;
+        const { accumPower, frames, binWidth, halfBins } = computeLTAS(channels, sampleRate);
+
+        const rawBandDb = new Float64Array(ISO_BANDS.length);
+        const refBandDb = new Float64Array(ISO_BANDS.length);
+
+        for (let i = 0; i < ISO_BANDS.length; i++) {
+          const fc = ISO_BANDS[i];
+          const fLow = fc * Math.pow(2, -smoothOct);
+          const fHigh = fc * Math.pow(2, smoothOct);
+          let sumP = 0;
+          let count = 0;
+
+          for (let b = 1; b < halfBins; b++) {
+            const f = b * binWidth;
+            if (f >= fLow && f <= fHigh) {
+              // Konversi PSD ke energi per-oktaf (proportional to f) agar sebanding dengan kurva logaritmik
+              sumP += (accumPower[b] / frames) * f;
+              count++;
+            }
+          }
+          const avgP = count > 0 ? sumP / count : 1e-12;
+          rawBandDb[i] = 10 * Math.log10(Math.max(avgP, 1e-12));
+          refBandDb[i] = getReferenceDb(fc, preset);
+        }
+
+        // Normalisasi ke titik 1 kHz (index 17) agar selisih level keseluruhan tidak memengaruhi bentuk EQ
+        const normAud = rawBandDb[17];
+        const normRef = refBandDb[17];
+        const targetCurve = new Float64Array(ISO_BANDS.length);
+        const refCurve = new Float64Array(ISO_BANDS.length);
+        const eqCurve = new Float64Array(ISO_BANDS.length);
+
+        for (let i = 0; i < ISO_BANDS.length; i++) {
+          targetCurve[i] = rawBandDb[i] - normAud;
+          refCurve[i] = refBandDb[i] - normRef;
+          let diff = (refCurve[i] - targetCurve[i]) * (blend / 100);
+          if (diff > maxLimit) diff = maxLimit;
+          if (diff < -maxLimit) diff = -maxLimit;
+          eqCurve[i] = diff;
+        }
+
+        return { targetCurve, refCurve, eqCurve };
+      }
+
+      // Biquad Peaking EQ + TPDF Dither 24-bit WAV Encoder
+      function applyBiquadPeaking(samples, sampleRate, freq, gainDb, Q) {
+        if (Math.abs(gainDb) < 0.05) return samples;
+        const A = Math.pow(10, gainDb / 40);
+        const w0 = (2 * Math.PI * freq) / sampleRate;
+        const alpha = Math.sin(w0) / (2 * Q);
+        const cosW0 = Math.cos(w0);
+
+        const b0 = 1 + alpha * A;
+        const b1 = -2 * cosW0;
+        const b2 = 1 - alpha * A;
+        const a0 = 1 + alpha / A;
+        const a1 = -2 * cosW0;
+        const a2 = 1 - alpha / A;
+
+        const nb0 = b0 / a0, nb1 = b1 / a0, nb2 = b2 / a0;
+        const na1 = a1 / a0, na2 = a2 / a0;
+
+        const out = new Float32Array(samples.length);
+        let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        for (let i = 0; i < samples.length; i++) {
+          const x0 = samples[i];
+          const y0 = nb0 * x0 + nb1 * x1 + nb2 * x2 - na1 * y1 - na2 * y2;
+          out[i] = y0;
+          x2 = x1; x1 = x0;
+          y2 = y1; y1 = y0;
+        }
+        return out;
+      }
+
+      function renderWav24(data) {
+        const { channels, sampleRate, eqCurve, outputGain } = data;
+        const numCh = channels.length;
+        const len = channels[0].length;
+        const processed = [];
+
+        for (let c = 0; c < numCh; c++) {
+          let buf = new Float32Array(channels[c]);
+          for (let b = 0; b < ISO_BANDS.length; b++) {
+            buf = applyBiquadPeaking(buf, sampleRate, ISO_BANDS[b], eqCurve[b], 4.318);
+          }
+          processed.push(buf);
+        }
+
+        const bytesPerSample = 3;
+        const blockAlign = numCh * bytesPerSample;
+        const dataSize = len * blockAlign;
+        const buffer = new ArrayBuffer(44 + dataSize);
+        const view = new DataView(buffer);
+
+        const writeStr = (offset, str) => {
+          for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+        };
+
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + dataSize, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true); // PCM
+        view.setUint16(22, numCh, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * blockAlign, true);
+        view.setUint16(32, blockAlign, true);
+        view.setUint16(34, 24, true);
+        writeStr(36, 'data');
+        view.setUint32(40, dataSize, true);
+
+        let offset = 44;
+        const maxInt24 = 8388607;
+        for (let i = 0; i < len; i++) {
+          for (let c = 0; c < numCh; c++) {
+            let s = processed[c][i] * outputGain;
+            // TPDF Dither 1 LSB pada skala 24-bit
+            const dither = (Math.random() - Math.random()) / maxInt24;
+            s += dither;
+            if (s > 1) s = 1;
+            if (s < -1) s = -1;
+            let val = Math.round(s * maxInt24);
+            if (val < 0) val += 16777216;
+            view.setUint8(offset++, val & 0xff);
+            view.setUint8(offset++, (val >> 8) & 0xff);
+            view.setUint8(offset++, (val >> 16) & 0xff);
+          }
+        }
+        return buffer;
+      }
+
+      self.onmessage = function(e) {
+        if (e.data.cmd === 'analyze') {
+          const res = analyze(e.data);
+          self.postMessage({ cmd: 'analyzed', result: res });
+        } else if (e.data.cmd === 'render') {
+          const wavBuffer = renderWav24(e.data);
+          self.postMessage({ cmd: 'rendered', wavBuffer }, [wavBuffer]);
+        }
+      };
+    `;
+
+    const blob = new Blob([workerCode], { type: 'application/javascript' });
+    const worker = new Worker(URL.createObjectURL(blob));
+
+    const fileAud = document.getElementById('fileAud');
+    const infoAud = document.getElementById('infoAud');
+    const curvePreset = document.getElementById('curvePreset');
+    const blendAmount = document.getElementById('blendAmount');
+    const maxLimit = document.getElementById('maxLimit');
+    const smoothFactor = document.getElementById('smoothFactor');
+    const outputGain = document.getElementById('outputGain');
+
+    const lblBlend = document.getElementById('lblBlend');
+    const lblLimit = document.getElementById('lblLimit');
+    const lblSmooth = document.getElementById('lblSmooth');
+    const lblGain = document.getElementById('lblGain');
+    const lblLegendRef = document.getElementById('lblLegendRef');
+    const statusText = document.getElementById('statusText');
+
+    const btnAnalyze = document.getElementById('btnAnalyze');
+    const btnRenderWav = document.getElementById('btnRenderWav');
+    const btnCopyEq = document.getElementById('btnCopyEq');
+    const tableContainer = document.getElementById('tableContainer');
+    const canvas = document.getElementById('eqCanvas');
+    const ctx = canvas.getContext('2d');
+
+    let decodedAudio = null;
+    let fileNameBase = 'audio';
+    let lastResult = null;
+
+    blendAmount.addEventListener('input', () => { lblBlend.textContent = blendAmount.value + '%'; });
+    maxLimit.addEventListener('input', () => { lblLimit.textContent = '±' + parseFloat(maxLimit.value).toFixed(1) + ' dB'; });
+    smoothFactor.addEventListener('change', () => {
+      const map = { '0.25': '1/2 Octave', '0.166': '1/3 Octave', '0.083': '1/6 Octave' };
+      lblSmooth.textContent = map[smoothFactor.value];
+    });
+    outputGain.addEventListener('change', () => {
+      lblGain.textContent = outputGain.options[outputGain.selectedIndex].text;
+    });
+    curvePreset.addEventListener('change', () => {
+      lblLegendRef.textContent = CURVE_META[curvePreset.value].label;
+    });
+
+    fileAud.addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      fileNameBase = file.name.replace(/\.[^/.]+$/, '');
+      statusText.textContent = 'Membaca & decode file audio...';
+      btnAnalyze.disabled = true;
+      btnRenderWav.disabled = true;
+      btnCopyEq.disabled = true;
+
+      try {
+        const arrayBuf = await file.arrayBuffer();
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const audioBuf = await audioCtx.decodeAudioData(arrayBuf);
+        const channels = [];
+        for (let c = 0; c < audioBuf.numberOfChannels; c++) {
+          channels.push(audioBuf.getChannelData(c));
+        }
+        decodedAudio = {
+          channels,
+          sampleRate: audioBuf.sampleRate,
+          duration: audioBuf.duration
+        };
+        infoAud.textContent = `${file.name} | ${audioBuf.sampleRate} Hz | ${audioBuf.numberOfChannels} ch | ${audioBuf.duration.toFixed(1)} detik`;
+        statusText.textContent = 'Audio siap dianalisa.';
+        btnAnalyze.disabled = false;
+        audioCtx.close();
+      } catch (err) {
+        statusText.textContent = 'Gagal membaca file audio: ' + err.message;
+      }
+    });
+
+    btnAnalyze.addEventListener('click', () => {
+      if (!decodedAudio) return;
+      statusText.textContent = 'Menghitung FFT LTAS...';
+      btnAnalyze.disabled = true;
+      worker.postMessage({
+        cmd: 'analyze',
+        channels: decodedAudio.channels,
+        sampleRate: decodedAudio.sampleRate,
+        preset: curvePreset.value,
+        blend: parseFloat(blendAmount.value),
+        maxLimit: parseFloat(maxLimit.value),
+        smoothOct: parseFloat(smoothFactor.value)
+      });
+    });
+
+    btnRenderWav.addEventListener('click', () => {
+      if (!decodedAudio || !lastResult) return;
+      statusText.textContent = 'Merender WAV 24-bit + TPDF dither...';
+      btnRenderWav.disabled = true;
+      worker.postMessage({
+        cmd: 'render',
+        channels: decodedAudio.channels,
+        sampleRate: decodedAudio.sampleRate,
+        eqCurve: lastResult.eqCurve,
+        outputGain: parseFloat(outputGain.value)
+      });
+    });
+
+    btnCopyEq.addEventListener('click', () => {
+      if (!lastResult) return;
+      const lines = ISO_BANDS.map((f, i) => {
+        const val = lastResult.eqCurve[i];
+        return `${f} Hz: ${val >= 0 ? '+' : ''}${val.toFixed(2)} dB`;
+      });
+      navigator.clipboard.writeText(lines.join('\n')).then(() => {
+        statusText.textContent = 'Nilai 31-band EQ disalin ke clipboard.';
+      });
+    });
+
+    worker.onmessage = (e) => {
+      if (e.data.cmd === 'analyzed') {
+        lastResult = e.data.result;
+        drawChart(lastResult);
+        renderTable(lastResult);
+        statusText.textContent = 'Analisa selesai.';
+        btnAnalyze.disabled = false;
+        btnRenderWav.disabled = false;
+        btnCopyEq.disabled = false;
+      } else if (e.data.cmd === 'rendered') {
+        const wavBlob = new Blob([e.data.wavBuffer], { type: 'audio/wav' });
+        const url = URL.createObjectURL(wavBlob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${fileNameBase}_${CURVE_META[curvePreset.value].tag}_24bit.wav`;
+        a.click();
+        URL.revokeObjectURL(url);
+        statusText.textContent = 'File WAV 24-bit berhasil diunduh.';
+        btnRenderWav.disabled = false;
+      }
+    };
+
+    function drawChart({ targetCurve, refCurve, eqCurve }) {
+      const w = canvas.width;
+      const h = canvas.height;
+      const padL = 48, padR = 20, padT = 20, padB = 30;
+      const plotW = w - padL - padR;
+      const plotH = h - padT - padB;
+
+      ctx.clearRect(0, 0, w, h);
+
+      const minDb = -24, maxDb = 24;
+      const yFromDb = (db) => padT + ((maxDb - db) / (maxDb - minDb)) * plotH;
+      const xFromFreq = (f) => padL + (Math.log10(f / 20) / Math.log10(20000 / 20)) * plotW;
+
+      // Grid horizontal (dB)
+      ctx.strokeStyle = '#222730';
+      ctx.lineWidth = 1;
+      ctx.fillStyle = '#8b949e';
+      ctx.font = '11px system-ui';
+      ctx.textAlign = 'right';
+      for (let db = -24; db <= 24; db += 6) {
+        const y = yFromDb(db);
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(w - padR, y);
+        ctx.strokeStyle = db === 0 ? '#3d4450' : '#1f242c';
+        ctx.stroke();
+        ctx.fillText((db > 0 ? '+' : '') + db + ' dB', padL - 6, y + 4);
+      }
+
+      // Grid vertikal (Frekuensi)
+      const gridFreqs = [20, 31.5, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
+      ctx.textAlign = 'center';
+      gridFreqs.forEach(f => {
+        const x = xFromFreq(f);
+        ctx.beginPath();
+        ctx.moveTo(x, padT);
+        ctx.lineTo(x, h - padB);
+        ctx.strokeStyle = '#1f242c';
+        ctx.stroke();
+        const label = f >= 1000 ? (f / 1000) + 'k' : f;
+        ctx.fillText(label, x, h - 10);
+      });
+
+      const plotLine = (arr, color, width) => {
+        ctx.beginPath();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        arr.forEach((val, idx) => {
+          const x = xFromFreq(ISO_BANDS[idx]);
+          const y = yFromDb(Math.max(minDb, Math.min(maxDb, val)));
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      };
+
+      plotLine(refCurve, '#ec4899', 2);
+      plotLine(targetCurve, '#f59e0b', 2);
+      plotLine(eqCurve, '#10b981', 2.5);
+    }
+
+    function renderTable({ targetCurve, refCurve, eqCurve }) {
+      let html = '<table><thead><tr><th>Band (Hz)</th>';
+      ISO_BANDS.forEach(f => {
+        html += `<th>${f >= 1000 ? (f / 1000) + 'k' : f}</th>`;
+      });
+      html += '</tr></thead><tbody>';
+
+      html += '<tr><th>Target (dB)</th>';
+      targetCurve.forEach(v => { html += `<td>${v.toFixed(1)}</td>`; });
+      html += '</tr>';
+
+      html += '<tr><th>Ref (dB)</th>';
+      refCurve.forEach(v => { html += `<td>${v.toFixed(1)}</td>`; });
+      html += '</tr>';
+
+      html += '<tr><th>Koreksi EQ</th>';
+      eqCurve.forEach(v => {
+        const cls = v > 0.05 ? 'pos' : (v < -0.05 ? 'neg' : '');
+        html += `<td class="${cls}">${v >= 0 ? '+' : ''}${v.toFixed(2)}</td>`;
+      });
+      html += '</tr></tbody></table>';
+
+      tableContainer.innerHTML = html;
+    }
+  })();
+  </script>
+</body>
+</html>
