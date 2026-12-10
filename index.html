@@ -72,7 +72,7 @@
 <body>
 
   <h1>Reference Curve FFT Analyzer & WAV Renderer</h1>
-  <p class="sub">Bandingkan spektrum rata-rata (LTAS) audio terhadap kurva referensi pilihan, hitung koreksi EQ aktif (40 Hz – 12.500 Hz), lalu render ke WAV 24-bit dengan TPDF dither.</p>
+  <p class="sub">Bandingkan spektrum rata-rata (LTAS) audio terhadap kurva referensi pilihan, hitung koreksi EQ sesuai rentang aktif, lalu render ke WAV 24-bit dengan TPDF dither.</p>
 
   <div class="card">
     <h2><span class="dot" style="background: var(--aud);"></span> File Audio Target</h2>
@@ -88,6 +88,13 @@
         <option value="brown">Brown Noise (-6 dB/oct)</option>
         <option value="harman">Harman-Inspired</option>
         <option value="white">White Noise (0 dB/oct)</option>
+      </select>
+    </div>
+    <div class="ctrl-group">
+      <label>Rentang Koreksi EQ:</label>
+      <select id="corrRange">
+        <option value="63-8000" selected>63 Hz – 8 kHz (Aman & Umum)</option>
+        <option value="40-12500">40 Hz – 12.5 kHz (Full Range)</option>
       </select>
     </div>
     <div class="ctrl-group">
@@ -123,7 +130,7 @@
     <div class="legend">
       <span><i class="dot" style="background:var(--pink)"></i> <span id="lblLegendRef">Referensi Pink Noise (-3 dB/oct)</span></span>
       <span><i class="dot" style="background:var(--aud)"></i> Spektrum Audio Target</span>
-      <span><i class="dot" style="background:var(--eq)"></i> Kurva Koreksi EQ (Aktif 40 Hz – 12.5 kHz)</span>
+      <span><i class="dot" style="background:var(--eq)"></i> <span id="lblLegendEq">Kurva Koreksi EQ (Aktif 63 Hz – 8 kHz)</span></span>
     </div>
     <div class="audio-bar">
       <button type="button" class="secondary" id="btnRenderWav" disabled>Render & Download WAV 24-bit</button>
@@ -133,8 +140,8 @@
 
   <div class="card">
     <h2>Tabel Koreksi 31-Band EQ</h2>
-    <p style="font-size:0.78rem;color:var(--muted);margin:0 0 6px;">
-      Nilai positif (+) = <strong>boost</strong>, nilai negatif (-) = <strong>cut</strong>. Band di bawah <strong>40 Hz</strong> dan di atas <strong>12.5 kHz</strong> dikunci ke <strong>0.00 dB</strong> (bypass).
+    <p id="lblTableNote" style="font-size:0.78rem;color:var(--muted);margin:0 0 6px;">
+      Nilai positif (+) = <strong>boost</strong>, nilai negatif (-) = <strong>cut</strong>. Band di luar <strong>63 Hz – 8 kHz</strong> dikunci ke <strong>0.00 dB</strong> (bypass).
     </p>
     <div class="table-wrap" id="tableContainer">
       <div style="color:var(--muted);font-size:0.82rem;">Belum ada hasil analisa.</div>
@@ -143,9 +150,6 @@
 
   <script>
   (function() {
-    const MIN_CORR_FREQ = 40;
-    const MAX_CORR_FREQ = 12500;
-
     const CURVE_META = {
       pink: { label: 'Referensi Pink Noise (-3 dB/oct)', tag: 'PinkMatched' },
       brown: { label: 'Referensi Brown Noise (-6 dB/oct)', tag: 'BrownMatched' },
@@ -161,8 +165,6 @@
 
     const workerBody = `
       const ISO_BANDS = ${JSON.stringify(ISO_BANDS)};
-      const MIN_CORR_FREQ = ${MIN_CORR_FREQ};
-      const MAX_CORR_FREQ = ${MAX_CORR_FREQ};
 
       function radix2FFT(re, im) {
         const n = re.length;
@@ -253,7 +255,7 @@
       }
 
       function analyze(data) {
-        const { channels, sampleRate, preset, blend, maxLimit, smoothOct } = data;
+        const { channels, sampleRate, preset, blend, maxLimit, smoothOct, minCorrFreq, maxCorrFreq } = data;
         const { accumPower, frames, binWidth, halfBins } = computeLTAS(channels, sampleRate);
 
         const rawBandDb = new Float64Array(ISO_BANDS.length);
@@ -289,7 +291,7 @@
           targetCurve[i] = rawBandDb[i] - normAud;
           refCurve[i] = refBandDb[i] - normRef;
 
-          if (fc < MIN_CORR_FREQ || fc > MAX_CORR_FREQ) {
+          if (fc < minCorrFreq || fc > maxCorrFreq) {
             eqCurve[i] = 0;
           } else {
             let diff = (refCurve[i] - targetCurve[i]) * (blend / 100);
@@ -302,7 +304,9 @@
         return {
           targetCurve: Array.from(targetCurve),
           refCurve: Array.from(refCurve),
-          eqCurve: Array.from(eqCurve)
+          eqCurve: Array.from(eqCurve),
+          minCorrFreq,
+          maxCorrFreq
         };
       }
 
@@ -336,7 +340,7 @@
       }
 
       function renderWav24(data) {
-        const { channels, sampleRate, eqCurve, outputGain } = data;
+        const { channels, sampleRate, eqCurve, outputGain, minCorrFreq, maxCorrFreq } = data;
         const numCh = channels.length;
         const len = channels[0].length;
         const processed = [];
@@ -345,7 +349,7 @@
           let buf = new Float32Array(channels[c]);
           for (let b = 0; b < ISO_BANDS.length; b++) {
             const fc = ISO_BANDS[b];
-            if (fc < MIN_CORR_FREQ || fc > MAX_CORR_FREQ) continue;
+            if (fc < minCorrFreq || fc > maxCorrFreq) continue;
             buf = applyBiquadPeaking(buf, sampleRate, fc, eqCurve[b], 4.318);
           }
           processed.push(buf);
@@ -417,6 +421,7 @@
     const fileAud = document.getElementById('fileAud');
     const infoAud = document.getElementById('infoAud');
     const curvePreset = document.getElementById('curvePreset');
+    const corrRange = document.getElementById('corrRange');
     const blendAmount = document.getElementById('blendAmount');
     const maxLimit = document.getElementById('maxLimit');
     const smoothFactor = document.getElementById('smoothFactor');
@@ -427,6 +432,8 @@
     const lblSmooth = document.getElementById('lblSmooth');
     const lblGain = document.getElementById('lblGain');
     const lblLegendRef = document.getElementById('lblLegendRef');
+    const lblLegendEq = document.getElementById('lblLegendEq');
+    const lblTableNote = document.getElementById('lblTableNote');
     const statusText = document.getElementById('statusText');
 
     const btnAnalyze = document.getElementById('btnAnalyze');
@@ -440,6 +447,23 @@
     let fileNameBase = 'audio';
     let lastResult = null;
 
+    function getCorrBounds() {
+      const [minStr, maxStr] = corrRange.value.split('-');
+      return { minCorrFreq: parseFloat(minStr), maxCorrFreq: parseFloat(maxStr) };
+    }
+
+    function formatRangeLabel({ minCorrFreq, maxCorrFreq }) {
+      const minLbl = minCorrFreq >= 1000 ? (minCorrFreq / 1000) + ' kHz' : minCorrFreq + ' Hz';
+      const maxLbl = maxCorrFreq >= 1000 ? (maxCorrFreq / 1000) + ' kHz' : maxCorrFreq + ' Hz';
+      return `${minLbl} – ${maxLbl}`;
+    }
+
+    function syncRangeLabels() {
+      const textRange = formatRangeLabel(getCorrBounds());
+      lblLegendEq.textContent = `Kurva Koreksi EQ (Aktif ${textRange})`;
+      lblTableNote.innerHTML = `Nilai positif (+) = <strong>boost</strong>, nilai negatif (-) = <strong>cut</strong>. Band di luar <strong>${textRange}</strong> dikunci ke <strong>0.00 dB</strong> (bypass).`;
+    }
+
     blendAmount.addEventListener('input', () => { lblBlend.textContent = blendAmount.value + '%'; });
     maxLimit.addEventListener('input', () => { lblLimit.textContent = '±' + parseFloat(maxLimit.value).toFixed(1) + ' dB'; });
     smoothFactor.addEventListener('change', () => {
@@ -452,12 +476,13 @@
     curvePreset.addEventListener('change', () => {
       lblLegendRef.textContent = CURVE_META[curvePreset.value].label;
     });
+    corrRange.addEventListener('change', syncRangeLabels);
 
     function handleAnalyzed(result) {
       lastResult = result;
       drawChart(lastResult);
       renderTable(lastResult);
-      statusText.textContent = 'Analisa selesai (koreksi aktif: 40 Hz – 12.5 kHz).';
+      statusText.textContent = `Analisa selesai (koreksi aktif: ${formatRangeLabel(result)}).`;
       btnAnalyze.disabled = false;
       btnRenderWav.disabled = false;
       btnCopyEq.disabled = false;
@@ -517,6 +542,7 @@
       if (!decodedAudio) return;
       statusText.textContent = 'Menghitung FFT LTAS...';
       btnAnalyze.disabled = true;
+      const { minCorrFreq, maxCorrFreq } = getCorrBounds();
       const payload = {
         cmd: 'analyze',
         channels: decodedAudio.channels,
@@ -524,7 +550,9 @@
         preset: curvePreset.value,
         blend: parseFloat(blendAmount.value),
         maxLimit: parseFloat(maxLimit.value),
-        smoothOct: parseFloat(smoothFactor.value)
+        smoothOct: parseFloat(smoothFactor.value),
+        minCorrFreq,
+        maxCorrFreq
       };
       if (worker) {
         worker.postMessage(payload);
@@ -542,7 +570,9 @@
         channels: decodedAudio.channels,
         sampleRate: decodedAudio.sampleRate,
         eqCurve: lastResult.eqCurve,
-        outputGain: parseFloat(outputGain.value)
+        outputGain: parseFloat(outputGain.value),
+        minCorrFreq: lastResult.minCorrFreq,
+        maxCorrFreq: lastResult.maxCorrFreq
       };
       if (worker) {
         worker.postMessage(payload);
@@ -553,9 +583,10 @@
 
     btnCopyEq.addEventListener('click', () => {
       if (!lastResult) return;
+      const { minCorrFreq, maxCorrFreq } = lastResult;
       const lines = ISO_BANDS.map((f, i) => {
         const val = lastResult.eqCurve[i];
-        const status = (f < MIN_CORR_FREQ || f > MAX_CORR_FREQ) ? ' (bypass)' : '';
+        const status = (f < minCorrFreq || f > maxCorrFreq) ? ' (bypass)' : '';
         return `${f} Hz: ${val >= 0 ? '+' : ''}${val.toFixed(2)} dB${status}`;
       });
       navigator.clipboard.writeText(lines.join('\n')).then(() => {
@@ -563,7 +594,7 @@
       });
     });
 
-    function drawChart({ targetCurve, refCurve, eqCurve }) {
+    function drawChart({ targetCurve, refCurve, eqCurve, minCorrFreq, maxCorrFreq }) {
       const w = canvas.width;
       const h = canvas.height;
       const padL = 48, padR = 20, padT = 20, padB = 30;
@@ -576,9 +607,8 @@
       const yFromDb = (db) => padT + ((maxDb - db) / (maxDb - minDb)) * plotH;
       const xFromFreq = (f) => padL + (Math.log10(f / 20) / Math.log10(20000 / 20)) * plotW;
 
-      // Arsir halus zona bypass (< 40 Hz dan > 12.5 kHz)
-      const xMinCorr = xFromFreq(MIN_CORR_FREQ);
-      const xMaxCorr = xFromFreq(MAX_CORR_FREQ);
+      const xMinCorr = xFromFreq(minCorrFreq);
+      const xMaxCorr = xFromFreq(maxCorrFreq);
       ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
       ctx.fillRect(padL, padT, xMinCorr - padL, plotH);
       ctx.fillRect(xMaxCorr, padT, (w - padR) - xMaxCorr, plotH);
@@ -597,14 +627,14 @@
         ctx.fillText((db > 0 ? '+' : '') + db + ' dB', padL - 6, y + 4);
       }
 
-      const gridFreqs = [20, 31.5, 40, 100, 200, 500, 1000, 2000, 5000, 12500, 20000];
+      const gridFreqs = [20, 31.5, 63, 100, 200, 500, 1000, 2000, 5000, 8000, 12500, 20000];
       ctx.textAlign = 'center';
       gridFreqs.forEach(f => {
         const x = xFromFreq(f);
         ctx.beginPath();
         ctx.moveTo(x, padT);
         ctx.lineTo(x, h - padB);
-        ctx.strokeStyle = (f === MIN_CORR_FREQ || f === MAX_CORR_FREQ) ? '#374151' : '#1f242c';
+        ctx.strokeStyle = (f === minCorrFreq || f === maxCorrFreq) ? '#374151' : '#1f242c';
         ctx.stroke();
         const label = f >= 1000 ? (f / 1000) + 'k' : f;
         ctx.fillText(label, x, h - 10);
@@ -628,7 +658,7 @@
       plotLine(eqCurve, '#10b981', 2.5);
     }
 
-    function renderTable({ targetCurve, refCurve, eqCurve }) {
+    function renderTable({ targetCurve, refCurve, eqCurve, minCorrFreq, maxCorrFreq }) {
       let html = '<table><thead><tr><th>Band (Hz)</th>';
       ISO_BANDS.forEach(f => {
         html += `<th>${f >= 1000 ? (f / 1000) + 'k' : f}</th>`;
@@ -646,7 +676,7 @@
       html += '<tr><th>Koreksi EQ</th>';
       eqCurve.forEach((v, idx) => {
         const f = ISO_BANDS[idx];
-        const isBypass = f < MIN_CORR_FREQ || f > MAX_CORR_FREQ;
+        const isBypass = f < minCorrFreq || f > maxCorrFreq;
         const cls = isBypass ? 'bypass' : (v > 0.05 ? 'pos' : (v < -0.05 ? 'neg' : ''));
         html += `<td class="${cls}">${v >= 0 ? '+' : ''}${v.toFixed(2)}</td>`;
       });
@@ -654,6 +684,8 @@
 
       tableContainer.innerHTML = html;
     }
+
+    syncRangeLabels();
   })();
   </script>
 </body>
